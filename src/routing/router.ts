@@ -88,7 +88,10 @@ export interface RouteEnvironment {
   /** Jev classifier; may reject (R2.3 fail-open). */
   classify: (input: { prompt: string; history?: string; contextTokens?: number; signal?: AbortSignal }) => Promise<RouteAnalysis>;
   /** Confirmation dialog for consent-gated switches (R10.1); optional. */
-  confirmSwitch?: (decision: RouteDecision) => Promise<boolean>;
+  /** `"subagent"` (fork, `levels` mode, light level only): decline the switch AND order the AI to use a subagent on the proposed model. */
+  confirmSwitch?: (decision: RouteDecision) => Promise<boolean | "subagent">;
+  /** Fork: called when the operator picked "suggest subagent to model". */
+  suggestSubagent?: (decision: RouteDecision) => void;
   /** Notifications (warn on Jev unavailability, notes, notify-mode). */
   notify?: (message: string, level?: "info" | "warning" | "error") => void;
   /** Persist a parked target (R5); injected so tests stay in-memory. */
@@ -564,7 +567,9 @@ export async function resolveRoute(input: RouteInput, env: RouteEnvironment): Pr
     config.mode === "levels" ||
     (config.mode === "confirm" && (config.confirm.tiers.length === 0 || config.confirm.tiers.includes(decision.tier)));
   if (fallbackGuarded) {
-    const accepted = env.confirmSwitch ? await env.confirmSwitch(decision) : config.mode !== "levels";
+    const answer = env.confirmSwitch ? await env.confirmSwitch(decision) : config.mode !== "levels";
+    if (answer === "subagent") env.suggestSubagent?.(decision);
+    const accepted = answer === true;
     if (!accepted) {
       return {
         route: { provider: failed.model.provider, id: failed.model.id, thinkingLevel: input.thinkingLevel },
@@ -663,7 +668,9 @@ async function applyConsent(
   const modelChanges = !previous || modelKey(previous) !== modelKey(decision.model);
   const guarded = modelChanges && (levels || (effectiveMode === "confirm" && (config.confirm.tiers.length === 0 || config.confirm.tiers.includes(decision.tier))));
   if (guarded) {
-    const accepted = env.confirmSwitch ? await env.confirmSwitch(decision) : !levels;
+    const answer = env.confirmSwitch ? await env.confirmSwitch(decision) : !levels;
+    if (answer === "subagent") env.suggestSubagent?.(decision);
+    const accepted = answer === true;
     if (!accepted) {
       const fallback = stickyOrFirst(env, previous, decision.notes);
       if (!fallback) throw new JevChainExhausted([], "switch declined and no current model available");

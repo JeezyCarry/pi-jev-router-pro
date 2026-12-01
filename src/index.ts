@@ -34,6 +34,62 @@ function playApprovalSound(): void {
   }
 }
 
+/** Break a line into chunks of at most `width` characters (plain text, no ANSI). */
+function wrapPlain(text: string, width: number): string[] {
+  const out: string[] = [];
+  for (const raw of text.split("\n")) {
+    let line = raw;
+    while (line.length > width && width > 0) {
+      let cut = line.lastIndexOf(" ", width);
+      if (cut <= 0) cut = width;
+      out.push(line.slice(0, cut));
+      line = line.slice(cut).trimStart();
+    }
+    out.push(line);
+  }
+  return out;
+}
+
+/**
+ * Fork: numbered choice dialog. Press 1..9 to answer at once; arrows + Enter also work.
+ * Returns the chosen index, or undefined on Escape or timeout (= declined).
+ */
+function askNumbered(ctx: ExtensionContext, prompt: string, options: string[], timeoutMs: number): Promise<number | undefined> {
+  return ctx.ui.custom<number | undefined>((tui, theme, keybindings, done) => {
+    let selected = 0;
+    let finished = false;
+    const finish = (value: number | undefined) => {
+      if (finished) return;
+      finished = true;
+      if (timer) clearTimeout(timer);
+      done(value);
+    };
+    const timer = timeoutMs > 0 ? setTimeout(() => finish(undefined), timeoutMs) : undefined;
+    return {
+      render(width: number): string[] {
+        const lines = wrapPlain(prompt, Math.max(10, width - 2)).map((l) => theme.fg("accent", l));
+        lines.push("");
+        options.forEach((option, i) => {
+          const text = `${i + 1}. ${option}`.slice(0, Math.max(10, width - 4));
+          lines.push(i === selected ? theme.fg("accent", `› ${text}`) : `  ${text}`);
+        });
+        lines.push("");
+        lines.push(theme.fg("dim", `Press 1-${options.length}, or use ↑/↓ and Enter. Esc = decline.`));
+        return lines;
+      },
+      handleInput(data: string): void {
+        if (/^[1-9]$/.test(data) && Number(data) <= options.length) return finish(Number(data) - 1);
+        if (data === "\x1b[A") selected = (selected + options.length - 1) % options.length;
+        else if (data === "\x1b[B") selected = (selected + 1) % options.length;
+        else if (keybindings.matches(data, "tui.select.confirm")) return finish(selected);
+        else if (keybindings.matches(data, "tui.select.cancel")) return finish(undefined);
+        tui.requestRender();
+      },
+      invalidate() {},
+    };
+  });
+}
+
 /**
  * pi-jev-router-pro — single-surface TypeSafe Jev model router (constitution §2).
  *
@@ -405,6 +461,15 @@ export default async function jevRouterProExtension(pi: ExtensionAPI): Promise<v
     }
   });
 
+  // Fork: deliver a parked "suggest subagent" order after the aborted run is idle, so it starts a new turn.
+  let pendingSubagentOrder: string | undefined;
+  pi.on("agent_settled", async () => {
+    if (!pendingSubagentOrder) return;
+    const content = pendingSubagentOrder;
+    pendingSubagentOrder = undefined;
+    pi.sendMessage({ customType: "jev-subagent-order", content, display: true }, { triggerTurn: true });
+  });
+
   pi.on("session_shutdown", async () => {
     quota?.stop();
     await runtime.persistState();
@@ -523,6 +588,16 @@ export default async function jevRouterProExtension(pi: ExtensionAPI): Promise<v
 
       const env = routeEnvironment();
       env.notify = (message, level) => notify(ctx, message, level ?? "info");
+      // Fork: "suggest subagent" → visible order to the AI (stays on the current model).
+      env.suggestSubagent = (decision) => {
+        const target = `${decision.target.provider}/${decision.target.model}`;
+        // Park the order; it is sent once the aborted run has fully settled (see agent_settled).
+        pendingSubagentOrder =
+          `Jev Router: do NOT do this task yourself. You MUST delegate it to a subagent that runs model ${target}` +
+          ` (thinking ${decision.thinkingLevel}). Reason: ${decision.reason}`;
+        // Stop the call that is about to run on the current model.
+        ctx.abort();
+      };
       if (ctx.hasUI && typeof ctx.ui.confirm === "function") {
         env.confirmSwitch = async (decision) => {
           // Fork `levels` mode: ask for every model change, play a sound, wait 1 minute.
@@ -536,11 +611,19 @@ export default async function jevRouterProExtension(pi: ExtensionAPI): Promise<v
             : `${decision.reason}\nAccept this switch?`;
           if (levels) playApprovalSound();
           const timeoutMs = levels ? LEVELS_CONFIRM_TIMEOUT_MS : runtime.config.confirm.timeoutMs;
-          const answer = await ctx.ui.confirm(
-            title,
-            body,
-            timeoutMs > 0 ? { timeout: timeoutMs } : undefined,
-          );
+          const timeout = timeoutMs > 0 ? { timeout: timeoutMs } : undefined;
+          // Fork (levels mode): numbered choices, answer with the 1/2/3 key.
+          if (levels && typeof ctx.ui.custom === "function") {
+            const light = TIER_LEVEL[decision.tier] === "light";
+            const options = light
+              ? ["Allow switch", "Decline", `Suggest subagent to ${target}`]
+              : ["Allow switch", "Decline"];
+            const index = await askNumbered(ctx, `${title}\n${body}`, options, timeoutMs);
+            if (index === 0) return true;
+            if (light && index === 2) return "subagent";
+            return false;
+          }
+          const answer = await ctx.ui.confirm(title, body, timeout);
           return answer === true;
         };
       }

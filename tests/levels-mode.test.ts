@@ -133,6 +133,29 @@ describe("levels mode routing", () => {
     expect(result.decision.action).toBe("skipped");
   });
 
+  it("'suggest subagent' keeps the current model and tells the caller which model to use", async () => {
+    const suggested: string[] = [];
+    const result = await resolveRoute(
+      input({ previous: { provider: "p", id: "medium", thinkingLevel: "low" } }),
+      env(TRIVIAL, {
+        confirmSwitch: async () => "subagent",
+        suggestSubagent: (decision) => suggested.push(`${decision.target.provider}/${decision.target.model}`),
+      }),
+    );
+    expect(suggested).toEqual(["p/light"]);
+    expect(result.route.id).toBe("medium");
+    expect(result.decision.action).toBe("skipped");
+  });
+
+  it("does not call suggestSubagent when you simply decline", async () => {
+    const suggested: string[] = [];
+    await resolveRoute(
+      input({ previous: { provider: "p", id: "medium", thinkingLevel: "low" } }),
+      env(TRIVIAL, { confirmSwitch: async () => false, suggestSubagent: (d) => suggested.push(d.model.id) }),
+    );
+    expect(suggested).toEqual([]);
+  });
+
   it("changes only the thinking level on the same model without asking, and shows it", async () => {
     let asked = 0;
     const result = await resolveRoute(
