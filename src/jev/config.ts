@@ -8,9 +8,10 @@ import type {
   QuotaFloors,
   RouteChain,
   RouteTarget,
+  ThinkingRange,
   Tier,
 } from "../domain/types.js";
-import { QUOTA_WINDOWS, TASK_KINDS, TIERS } from "../domain/types.js";
+import { LEVELS, QUOTA_WINDOWS, TASK_KINDS, THINKING_LEVELS, TIER_LEVEL, TIERS } from "../domain/types.js";
 import { normalizeQuotaFloors } from "../routing/quota.js";
 
 /** Unused legacy knob, accepted in profiles for shape compatibility. */
@@ -31,6 +32,8 @@ export const DEFAULT_CONFIG: JevRouterConfig = {
   enabled: true,
   mode: "auto",
   useDefaultModels: true,
+  levels: {},
+  thinking: { min: "low", max: "high" },
   apiKeyEnv: "TYPESAFE_API_KEY",
   endpointEnv: "TYPESAFE_API_URL",
   endpoint: "https://api.typesafe.ai/v1/systemone",
@@ -240,6 +243,21 @@ export function merge(base: JevRouterConfig, patch: unknown): JevRouterConfig {
       minQuota: { ...previous?.minQuota, ...normalizeQuotaFloors(patchRecord.minQuota) },
     };
   }
+  const rawLevels = readRecord(p.levels);
+  const levels = { ...base.levels };
+  for (const name of LEVELS) {
+    const chain = normalizeChain(rawLevels[name]);
+    if (chain) levels[name] = chain;
+  }
+  const thinkingPatch = readRecord(p.thinking);
+  const asThinking = (value: unknown, fallback: ThinkingRange["min"]) =>
+    typeof value === "string" && (THINKING_LEVELS as readonly string[]).includes(value) ? (value as ThinkingRange["min"]) : fallback;
+  let thinking: ThinkingRange = {
+    min: asThinking(thinkingPatch.min, base.thinking.min),
+    max: asThinking(thinkingPatch.max, base.thinking.max),
+  };
+  // A reversed range would make the ladder empty: swap it.
+  if (THINKING_LEVELS.indexOf(thinking.min) > THINKING_LEVELS.indexOf(thinking.max)) thinking = { min: thinking.max, max: thinking.min };
   return {
     ...base,
     ...(p as Partial<JevRouterConfig>),
@@ -249,6 +267,8 @@ export function merge(base: JevRouterConfig, patch: unknown): JevRouterConfig {
     free,
     confirm,
     quota,
+    levels,
+    thinking,
     recovery,
     budget: { ...base.budget, ...readRecord(p.budget) } as BudgetConfig,
     cache: { ...base.cache, ...readRecord(p.cache) } as CacheConfig,
@@ -269,14 +289,27 @@ export function effectiveConfig(profilePatch: unknown, env: NodeJS.ProcessEnv = 
   const useDefaults = typeof explicit === "boolean" ? explicit : DEFAULT_CONFIG.useDefaultModels;
   let config = useDefaults ? { ...DEFAULT_CONFIG } : { ...DEFAULT_CONFIG, routes: emptyChains(), kindModels: {} };
   config = merge(config, profilePatch);
+  if (Object.keys(config.levels).length > 0) config = applyLevels(config);
   if (env.JEV_ROUTER_MODE) {
     const mode = env.JEV_ROUTER_MODE.toLowerCase();
-    if (mode === "auto" || mode === "confirm" || mode === "notify") config.mode = mode;
+    if (mode === "auto" || mode === "confirm" || mode === "notify" || mode === "levels") config.mode = mode;
   }
   if (env.JEV_ROUTER_OFF === "1" || env.JEV_ROUTER_OFF === "true") {
     config.enabled = false;
   }
   return config;
+}
+
+/**
+ * Fork: `levels` is sugar over `routes`. The three level chains fill the five
+ * tiers (see TIER_LEVEL); kind specialists are dropped, so only the models you
+ * listed can be picked. A level you leave out stays empty and the chain builder
+ * falls back to the nearest tier that has a model.
+ */
+export function applyLevels(config: JevRouterConfig): JevRouterConfig {
+  const routes = emptyChains();
+  for (const tier of TIERS) routes[tier] = tier === "xpremium" ? [] : [...(config.levels[TIER_LEVEL[tier]] ?? [])];
+  return { ...config, routes, kindModels: {} };
 }
 
 function emptyChains(): Record<Tier, RouteChain> {
@@ -331,6 +364,8 @@ export function profileToRouterConfig(profile: JevProfile): Record<string, unkno
   if (profile.budget) routerConfiguration.budget = profile.budget;
   if (profile.cache) routerConfiguration.cache = profile.cache;
   if (profile.taskKinds) routerConfiguration.taskKinds = profile.taskKinds;
+  if (profile.levels) routerConfiguration.levels = profile.levels;
+  if (profile.thinking) routerConfiguration.thinking = profile.thinking;
   if (profile.confirm) routerConfiguration.confirm = profile.confirm;
   if (profile.recovery) routerConfiguration.recovery = profile.recovery;
   if (profile.quota) routerConfiguration.quota = profile.quota;

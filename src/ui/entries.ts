@@ -1,6 +1,7 @@
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import type { RouteDecision } from "../routing/router.js";
 import type { StoredJudgment } from "../domain/types.js";
+import { TIER_LEVEL } from "../domain/types.js";
 
 /**
  * Decision transcript entries (R2.2, constitution §3): every routing decision
@@ -15,8 +16,12 @@ export type EntryAction = "switched" | "kept" | "notified" | "skipped" | "fallba
 export interface DecisionEntryData {
   action: EntryAction;
   tier: string;
+  /** Fork: light/medium/heavy, set in `levels` mode (shown instead of the tier). */
+  level?: string;
   /** Dispatched physical model, `provider/model`. */
   model: string;
+  /** Thinking level Jev dispatches with. */
+  thinkingLevel?: string;
   kind: string;
   kindConfidence: number;
   complexity: number;
@@ -45,12 +50,14 @@ export function formatAnalysis(judgment: StoredJudgment): string {
   );
 }
 
-export function entryDataFromDecision(decision: RouteDecision, pressure: number): DecisionEntryData {
+export function entryDataFromDecision(decision: RouteDecision, pressure: number, levels = false): DecisionEntryData {
   const judgment = decision.analysis;
   return {
     action: decision.action,
     tier: decision.tier,
+    level: levels ? TIER_LEVEL[decision.tier] : undefined,
     model: `${decision.model.provider}/${decision.model.id}`,
+    thinkingLevel: decision.thinkingLevel,
     kind: judgment?.kind ?? decision.failure?.kind ?? "none",
     kindConfidence: judgment?.kindConfidence ?? 0,
     complexity: judgment?.complexity ?? 0,
@@ -68,7 +75,7 @@ export function makeEntryAppender(api: ExtensionAPI, dedupe = true): (data: Deci
   let lastSignature: string | undefined;
   return (data: DecisionEntryData) => {
     if (typeof api.appendEntry !== "function") return;
-    const signature = `${data.action}|${data.model}|${data.reason}|${data.notes.join("|")}`;
+    const signature = `${data.action}|${data.model}|${data.thinkingLevel ?? ""}|${data.reason}|${data.notes.join("|")}`;
     if (dedupe && lastSignature === signature) return;
     lastSignature = signature;
     try {
@@ -96,7 +103,7 @@ export async function registerEntryRenderer(api: ExtensionAPI): Promise<void> {
         return box;
       }
       const glyph = GLYPHS[data.action] ?? "·";
-      const label = `${theme.fg("accent", `jev-pro ${glyph} ${data.tier}`)}  ${theme.bold(data.model)}`;
+      const label = `${theme.fg("accent", `jev-pro ${glyph} ${data.level ?? data.tier}`)}  ${theme.bold(data.model)}${data.thinkingLevel ? theme.fg("dim", ` · thinking ${data.thinkingLevel}`) : ""}`;
       box.addChild(new Text(label, 0, 0));
       box.addChild(new Text(theme.fg("dim", data.reason), 0, 0));
       if (data.notes.length > 0) {

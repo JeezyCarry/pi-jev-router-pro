@@ -374,6 +374,28 @@ describe("consent modes (R10.1)", () => {
     expect(accepted.decision.tier).toBe("xpremium");
   });
 
+  it("confirm does not prompt when only the thinking level changes on the same model (fork patch)", async () => {
+    let asked = 0;
+    const result = await resolveRoute(
+      userInput({ previous: { provider: "p", id: "x1" }, thinkingLevel: "low" }),
+      env({
+        analysis: planJudgment,
+        config: config({
+          mode: "confirm",
+          kindModels: {},
+          routes: { xpremium: [{ provider: "p", model: "x1", thinkingLevel: "high" }] },
+        }),
+        confirmSwitch: async () => {
+          asked += 1;
+          return false;
+        },
+      }),
+    );
+    expect(asked).toBe(0);
+    expect(result.decision.action).toBe("kept");
+    expect(result.route).toMatchObject({ provider: "p", id: "x1", thinkingLevel: "high" });
+  });
+
   it("notify never switches: dispatches the current model and reports (R10.1)", async () => {
     const result = await resolveRoute(
       userInput({ previous: { provider: "p", id: "s1" } }),

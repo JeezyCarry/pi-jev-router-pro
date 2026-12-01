@@ -11,8 +11,34 @@
 export type Tier = "quick" | "standard" | "high" | "premium" | "xpremium";
 export const TIERS: readonly Tier[] = ["quick", "standard", "high", "premium", "xpremium"] as const;
 
-export type Mode = "auto" | "confirm" | "notify";
+/**
+ * Consent modes. `levels` (fork) = three model levels (light/medium/heavy):
+ * every MODEL change needs your approval, the router picks the thinking level itself.
+ */
+export type Mode = "auto" | "confirm" | "notify" | "levels";
 export type ThinkingLevel = "off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max";
+
+/** Ladder the router climbs in `levels` mode, weakest first. */
+export const THINKING_LEVELS: readonly ThinkingLevel[] = ["off", "minimal", "low", "medium", "high", "xhigh", "max"] as const;
+
+/** Fork: the three model levels of `levels` mode. */
+export type LevelName = "light" | "medium" | "heavy";
+export const LEVELS: readonly LevelName[] = ["light", "medium", "heavy"] as const;
+
+/** Fork: which tier the judged demand lands on → which level serves it. */
+export const TIER_LEVEL: Record<Tier, LevelName> = {
+  quick: "light",
+  standard: "medium",
+  high: "medium",
+  premium: "heavy",
+  xpremium: "heavy",
+};
+
+/** Fork: the thinking range the router may choose from in `levels` mode. */
+export interface ThinkingRange {
+  min: ThinkingLevel;
+  max: ThinkingLevel;
+}
 
 export interface RouteTarget {
   provider: string;
@@ -109,6 +135,10 @@ export interface JevRouterConfig {
    * entirely, so routing uses only the models your config provides (constitution §11).
    */
   useDefaultModels: boolean;
+  /** Fork: the models of `levels` mode. When set, they fill `routes` and clear `kindModels`. */
+  levels: Partial<Record<LevelName, RouteChain>>;
+  /** Fork: thinking range the router picks from in `levels` mode. */
+  thinking: ThinkingRange;
   apiKeyEnv: string;
   apiKey?: string;
   endpointEnv: string;
@@ -160,6 +190,10 @@ export interface JevProfile {
   name?: string;
   description?: string;
   useDefaultModels?: boolean;
+  /** Fork: `{ light, medium, heavy }`, each a model or an ordered fallback chain. */
+  levels?: Partial<Record<LevelName, RouteChain | RouteTarget>>;
+  /** Fork: thinking range for `levels` mode (default low..high). */
+  thinking?: Partial<ThinkingRange>;
   enabled?: boolean;
   mode?: Mode;
   apiKeyEnv?: string;

@@ -627,8 +627,8 @@ export function registerJevRouterCommand(pi: ExtensionAPI, ctx: ProCommandsConte
           return;
         case "mode": {
           const mode = (rest[0] ?? "").toLowerCase();
-          if (mode !== "auto" && mode !== "confirm" && mode !== "notify") {
-            notify(command, "usage: /jev-router mode auto|confirm|notify", "warning");
+          if (mode !== "auto" && mode !== "confirm" && mode !== "notify" && mode !== "levels") {
+            notify(command, "usage: /jev-router mode auto|confirm|notify|levels", "warning");
             return;
           }
           ctx.setMode(mode as Mode);

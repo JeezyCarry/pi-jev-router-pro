@@ -1,5 +1,5 @@
-import type { JevRouterConfig, RouteTarget, RouterState, StoredJudgment, Tier } from "../domain/types.js";
-import { TIERS } from "../domain/types.js";
+import type { JevRouterConfig, RouteTarget, RouterState, StoredJudgment, ThinkingLevel, ThinkingRange, Tier } from "../domain/types.js";
+import { THINKING_LEVELS, TIERS } from "../domain/types.js";
 import {
   buildOrderedChain,
   cacheHold,
@@ -106,6 +106,31 @@ function clamp(value: number, min: number, max: number): number {
 }
 
 const PREMIUM = TIERS.indexOf("premium");
+
+/**
+ * Fork (`levels` mode): the router picks the thinking level itself. Judged
+ * demand (0..3, the same number that picks the model level) is spread over the
+ * configured thinking range, so a trivial request thinks little and a heavy one a lot.
+ */
+export function thinkingForDemand(demand: number, range: ThinkingRange): ThinkingLevel {
+  const ladder = THINKING_LEVELS.slice(THINKING_LEVELS.indexOf(range.min), THINKING_LEVELS.indexOf(range.max) + 1);
+  return ladder[Math.round(clamp(demand / 3, 0, 1) * (ladder.length - 1))] ?? range.min;
+}
+
+/** In `levels` mode the judged demand decides the thinking level; elsewhere the pinned/session level stays. */
+function autoThinking(config: JevRouterConfig, demand: number | undefined, fallback: string): string {
+  return config.mode === "levels" && demand !== undefined ? thinkingForDemand(demand, config.thinking) : fallback;
+}
+
+/** Demand of a stored judgment, for paths that do not classify again (continuation, retry). */
+function demandFromStored(config: JevRouterConfig, judgment: StoredJudgment | undefined): number | undefined {
+  return judgment ? computeTier(judgment, config, { today: 0, month: 0, pressure: 0 }, []).demand : undefined;
+}
+
+/** A thinking change is applied silently, but must show in the chat entry. */
+function noteThinking(config: JevRouterConfig, notes: string[], before: string | undefined, after: string): void {
+  if (config.mode === "levels" && before && before !== after) notes.push(`thinking ${before} → ${after}`);
+}
 
 /**
  * Judgment → tier (port of the legacy `decide()` tier math):
@@ -321,13 +346,15 @@ export async function resolveRoute(input: RouteInput, env: RouteEnvironment): Pr
         spend: env.spend,
       });
       if (hold) {
+        const heldThinking = autoThinking(config, tierMath.demand, previous!.thinkingLevel ?? input.thinkingLevel);
+        noteThinking(config, notes, previous!.thinkingLevel, heldThinking);
         return {
-          route: { provider: previous!.provider, id: previous!.id, thinkingLevel: previous!.thinkingLevel ?? input.thinkingLevel },
+          route: { provider: previous!.provider, id: previous!.id, thinkingLevel: heldThinking },
           decision: {
             action: "kept",
             target: targetForModel(config, previousModel),
             model: previousModel,
-            thinkingLevel: previous!.thinkingLevel ?? input.thinkingLevel,
+            thinkingLevel: heldThinking,
             tier: TIERS[currentIndex] ?? "standard",
             tierIndex: currentIndex,
             desiredTier: TIERS[tierMath.desiredIndex],
@@ -342,11 +369,14 @@ export async function resolveRoute(input: RouteInput, env: RouteEnvironment): Pr
       }
     }
 
+    const thinking = autoThinking(config, tierMath.demand, pick.target.thinkingLevel ?? input.thinkingLevel);
+    noteThinking(config, notes, previous?.thinkingLevel, thinking);
+
     const desiredDecision: RouteDecision = {
       action: previousKey && modelKey(pick.model) === previousKey ? "kept" : "switched",
       target: pick.target,
       model: pick.model,
-      thinkingLevel: pick.target.thinkingLevel ?? input.thinkingLevel,
+      thinkingLevel: thinking,
       tier: TIERS[tierMath.index],
       tierIndex: tierMath.index,
       desiredTier: TIERS[tierMath.desiredIndex],
@@ -417,13 +447,15 @@ export async function resolveRoute(input: RouteInput, env: RouteEnvironment): Pr
       if (previous) return sticky(env, input, previous, notes, "no eligible route — staying");
       throw new JevChainExhausted([], "no eligible route for the continuation");
     }
+    const continuationThinking = autoThinking(config, demandFromStored(config, judgmentForState), pick.target.thinkingLevel ?? input.thinkingLevel);
+    noteThinking(config, notes, previous?.thinkingLevel, continuationThinking);
     return {
-      route: { provider: pick.target.provider, id: pick.target.model, thinkingLevel: pick.target.thinkingLevel ?? input.thinkingLevel },
+      route: { provider: pick.target.provider, id: pick.target.model, thinkingLevel: continuationThinking },
       decision: {
         action: "switched",
         target: pick.target,
         model: pick.model,
-        thinkingLevel: pick.target.thinkingLevel ?? input.thinkingLevel,
+        thinkingLevel: continuationThinking,
         tier: TIERS[tierIndex],
         tierIndex,
         reason: `continuation re-resolve (${kind} → ${TIERS[tierIndex]})`,
@@ -510,11 +542,14 @@ export async function resolveRoute(input: RouteInput, env: RouteEnvironment): Pr
   const judgment = input.state?.lastJudgment;
   const tierIdx = Math.min(tierForModel(pickKey, config) ?? tierIndexFromStored(config, input.state, judgment), PREMIUM + (config.routes.xpremium.length > 0 ? 1 : 0));
 
+  const fallbackThinking = autoThinking(config, demandFromStored(config, judgment), pick.target.thinkingLevel ?? input.thinkingLevel);
+  noteThinking(config, notes, failed.model.thinkingLevel, fallbackThinking);
+
   const decision: RouteDecision = {
     action: "fallback",
     target: pick.target,
     model: pick.model,
-    thinkingLevel: pick.target.thinkingLevel ?? input.thinkingLevel,
+    thinkingLevel: fallbackThinking,
     tier: TIERS[tierIdx] ?? "standard",
     tierIndex: tierIdx,
     reason: `${kind === "permanent" ? "permanent failure" : kind === "transient" ? "transient failure" : "failure"} on ${failedKey} → fallback`,
@@ -524,8 +559,12 @@ export async function resolveRoute(input: RouteInput, env: RouteEnvironment): Pr
   };
 
   // R10.1: consent-gated fallback when confirm mode guards the candidate tier.
-  if (config.mode === "confirm" && (config.confirm.tiers.length === 0 || config.confirm.tiers.includes(decision.tier)) && env.confirmSwitch) {
-    const accepted = await env.confirmSwitch(decision);
+  // Fork `levels` mode: a fallback to another model is always asked; no way to ask = declined.
+  const fallbackGuarded =
+    config.mode === "levels" ||
+    (config.mode === "confirm" && (config.confirm.tiers.length === 0 || config.confirm.tiers.includes(decision.tier)));
+  if (fallbackGuarded) {
+    const accepted = env.confirmSwitch ? await env.confirmSwitch(decision) : config.mode !== "levels";
     if (!accepted) {
       return {
         route: { provider: failed.model.provider, id: failed.model.id, thinkingLevel: input.thinkingLevel },
@@ -616,21 +655,27 @@ async function applyConsent(
   // Consent modes (R10.1, constitution §9): `confirm` prompts for switches
   // per `confirm.tiers` (empty list → all switches); `auto` is silent;
   // `notify` was handled above.
-  const guarded = effectiveMode === "confirm" && (config.confirm.tiers.length === 0 || config.confirm.tiers.includes(decision.tier));
-  if (guarded && env.confirmSwitch) {
-    const accepted = await env.confirmSwitch(decision);
+  // Fork patch: only a change of MODEL needs consent. A tier or thinking-level
+  // change on the same model is applied silently.
+  // Fork `levels` mode: EVERY model change needs consent (ignores `confirm.tiers`),
+  // and without a way to ask (no UI) the switch is declined.
+  const levels = config.mode === "levels";
+  const modelChanges = !previous || modelKey(previous) !== modelKey(decision.model);
+  const guarded = modelChanges && (levels || (effectiveMode === "confirm" && (config.confirm.tiers.length === 0 || config.confirm.tiers.includes(decision.tier))));
+  if (guarded) {
+    const accepted = env.confirmSwitch ? await env.confirmSwitch(decision) : !levels;
     if (!accepted) {
       const fallback = stickyOrFirst(env, previous, decision.notes);
       if (!fallback) throw new JevChainExhausted([], "switch declined and no current model available");
       env.notify?.(`jev-router-pro: kept the current model (${modelKey(fallback.model)})`, "info");
       return {
-        route: { provider: fallback.target.provider, id: fallback.target.model, thinkingLevel: fallback.target.thinkingLevel ?? input.thinkingLevel },
+        route: { provider: fallback.target.provider, id: fallback.target.model, thinkingLevel: levels ? decision.thinkingLevel : (fallback.target.thinkingLevel ?? input.thinkingLevel) },
         decision: {
           ...decision,
           action: "skipped",
           target: fallback.target,
           model: fallback.model,
-          thinkingLevel: fallback.target.thinkingLevel ?? input.thinkingLevel,
+          thinkingLevel: levels ? decision.thinkingLevel : (fallback.target.thinkingLevel ?? input.thinkingLevel),
           reason: `${decision.reason} — switch declined`,
         },
         state: { ...baseState, attempted: [modelKey(fallback.model)] },

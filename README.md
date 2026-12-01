@@ -79,6 +79,31 @@ switches (tier jumps and fallbacks) per `confirm.tiers`/timeout policy; `notify`
 it dispatches the current model and reports what it would have done. Env knobs
 `JEV_ROUTER_MODE` and `JEV_ROUTER_OFF` are honored.
 
+### `levels` mode (fork)
+
+Three models instead of five tiers, and you approve every model change. The router picks the
+thinking level itself and shows it in the chat entry (`thinking low → high`).
+
+```json
+{
+  "mode": "levels",
+  "levels": {
+    "light":  { "provider": "pi-claude-cli", "model": "claude-haiku-5-5" },
+    "medium": { "provider": "pi-claude-cli", "model": "claude-sonnet-5-5" },
+    "heavy":  { "provider": "pi-claude-cli", "model": "claude-opus-5-5" }
+  },
+  "thinking": { "min": "low", "max": "high" }
+}
+```
+
+1. A level is one model or an ordered fallback chain. Kind specialists are dropped.
+2. Tier → level: quick = light, standard + high = medium, premium + xpremium = heavy.
+3. Every model change (also a fallback after a failure) asks for approval and plays a sound (macOS) and waits 1 minute; no answer = declined.
+   With no UI to ask, the router stays on the current model.
+4. Thinking level = judged demand (0..3, deep reasoning included) spread over `thinking.min..max`.
+   Same model + new thinking level is applied without asking. Pinned `thinkingLevel` values are ignored.
+5. `/jev-router mode levels` switches to it for the session.
+
 ## Files
 
 | File | Purpose |

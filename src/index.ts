@@ -2,7 +2,7 @@ import type { ExtensionAPI, ExtensionContext, ModelRoute, ModelRouteRequest } fr
 import type { Message, ModelThinkingLevel } from "@earendil-works/pi-ai";
 import { Type } from "typebox";
 import type { Mode, ProConfig, RouterState } from "./domain/types.js";
-import { TIERS } from "./domain/types.js";
+import { TIERS, TIER_LEVEL } from "./domain/types.js";
 import { buildOrderedChain, decisionReason, firstAvailable, type AvailableModel, type TargetEligibility } from "./domain/chain.js";
 import { JevChainExhausted } from "./domain/errors.js";
 import { computeTier, resolveRoute, type RouteDecision, type RouteInput } from "./routing/router.js";
@@ -17,6 +17,22 @@ import { entryDataFromDecision, makeEntryAppender, registerEntryRenderer } from 
 import { notify, updateStatus } from "./ui/status.js";
 import { proConfigPath, proQuotaPath, proStatePath, profilesPath, readLegacyRouterNames, legacyRouterConfigPath } from "./storage/paths.js";
 import { readFile } from "node:fs/promises";
+import { spawn } from "node:child_process";
+
+/** Fork `levels` mode: how long a model-switch approval waits before it counts as declined. */
+const LEVELS_CONFIRM_TIMEOUT_MS = 60_000;
+
+/** Fork: audible alert for an approval request (macOS only; silently skipped elsewhere or on failure). */
+function playApprovalSound(): void {
+  if (process.platform !== "darwin") return;
+  try {
+    const child = spawn("afplay", ["/System/Library/Sounds/Glass.aiff"], { stdio: "ignore", detached: true });
+    child.on("error", () => {});
+    child.unref();
+  } catch {
+    // A missing sound must never block the approval dialog.
+  }
+}
 
 /**
  * pi-jev-router-pro — single-surface TypeSafe Jev model router (constitution §2).
@@ -245,7 +261,7 @@ export default async function jevRouterProExtension(pi: ExtensionAPI): Promise<v
 
   function recordDecision(decision: RouteDecision): void {
     lastDecision = decision;
-    appendDecision(entryDataFromDecision(decision, spendNow().pressure));
+    appendDecision(entryDataFromDecision(decision, spendNow().pressure, runtime.config.mode === "levels"));
   }
 
   function findVirtualModel(ctx: ExtensionContext) {
@@ -509,10 +525,21 @@ export default async function jevRouterProExtension(pi: ExtensionAPI): Promise<v
       env.notify = (message, level) => notify(ctx, message, level ?? "info");
       if (ctx.hasUI && typeof ctx.ui.confirm === "function") {
         env.confirmSwitch = async (decision) => {
+          // Fork `levels` mode: ask for every model change, play a sound, wait 1 minute.
+          // No answer within that time = declined (the current model stays).
+          const levels = runtime.config.mode === "levels";
+          const target = `${decision.target.provider}/${decision.target.model}`;
+          const from = request.previous ? `${request.previous.model.provider}/${request.previous.model.id}` : "none";
+          const title = levels ? `Jev: switch model ${from} → ${target}?` : `Jev → ${decision.tier} (${target})`;
+          const body = levels
+            ? `${TIER_LEVEL[decision.tier]} · thinking ${decision.thinkingLevel}\n${decision.reason}\nApprove this model switch? (declined after 1 minute)`
+            : `${decision.reason}\nAccept this switch?`;
+          if (levels) playApprovalSound();
+          const timeoutMs = levels ? LEVELS_CONFIRM_TIMEOUT_MS : runtime.config.confirm.timeoutMs;
           const answer = await ctx.ui.confirm(
-            `Jev → ${decision.tier} (${decision.target.provider}/${decision.target.model})`,
-            `${decision.reason}\nAccept this switch?`,
-            runtime.config.confirm.timeoutMs > 0 ? { timeout: runtime.config.confirm.timeoutMs } : undefined,
+            title,
+            body,
+            timeoutMs > 0 ? { timeout: timeoutMs } : undefined,
           );
           return answer === true;
         };
